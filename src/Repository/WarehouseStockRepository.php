@@ -19,9 +19,20 @@ class WarehouseStockRepository extends ServiceEntityRepository
     public function findByProductIds(array $productIds): array
     {
         return $this->createQueryBuilder('ws')
-            ->select('IDENTITY(ws.warehouse) as warehouseId, IDENTITY(ws.product) as productId, ws.quantity')
+            ->select(
+                'IDENTITY(ws.warehouse) as warehouseId',
+                'IDENTITY(ws.product) as productId',
+                'ws.quantity - COALESCE(SUM(r.quantity), 0) as quantity'
+            )
+            ->leftJoin(
+                \App\Entity\OrderReservation::class,
+                'r',
+                'WITH',
+                'r.warehouse = ws.warehouse AND r.product = ws.product'
+            )
             ->where('ws.product IN (:productIds)')
-            ->andWhere('ws.quantity > 0')
+            ->groupBy('ws.id, ws.warehouse, ws.product, ws.quantity')
+            ->having('ws.quantity - COALESCE(SUM(r.quantity), 0) > 0')
             ->setParameter('productIds', $productIds)
             ->getQuery()
             ->getArrayResult();
