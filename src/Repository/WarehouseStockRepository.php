@@ -16,28 +16,36 @@ class WarehouseStockRepository extends ServiceEntityRepository
         parent::__construct($registry, WarehouseStock::class);
     }
 
-    //    /**
-    //     * @return WarehouseStock[] Returns an array of WarehouseStock objects
-    //     */
-    //    public function findByExampleField($value): array
-    //    {
-    //        return $this->createQueryBuilder('w')
-    //            ->andWhere('w.exampleField = :val')
-    //            ->setParameter('val', $value)
-    //            ->orderBy('w.id', 'ASC')
-    //            ->setMaxResults(10)
-    //            ->getQuery()
-    //            ->getResult()
-    //        ;
-    //    }
+    public function findByProductIds(array $productIds): array
+    {
+        return $this->createQueryBuilder('ws')
+            ->select('IDENTITY(ws.warehouse) as warehouseId, IDENTITY(ws.product) as productId, ws.quantity')
+            ->where('ws.product IN (:productIds)')
+            ->andWhere('ws.quantity > 0')
+            ->setParameter('productIds', $productIds)
+            ->getQuery()
+            ->getArrayResult();
+    }
 
-    //    public function findOneBySomeField($value): ?WarehouseStock
-    //    {
-    //        return $this->createQueryBuilder('w')
-    //            ->andWhere('w.exampleField = :val')
-    //            ->setParameter('val', $value)
-    //            ->getQuery()
-    //            ->getOneOrNullResult()
-    //        ;
-    //    }
+    public function getWarehouseCoordinates(array $warehouseIds): array
+    {
+        $rows = $this->createQueryBuilder('ws')
+            ->select('IDENTITY(ws.warehouse) as id, w.latitude, w.longitude')
+            ->join('ws.warehouse', 'w')
+            ->where('ws.warehouse IN (:ids)')
+            ->setParameter('ids', $warehouseIds)
+            ->groupBy('ws.warehouse, w.latitude, w.longitude')
+            ->getQuery()
+            ->getArrayResult();
+
+        $result = [];
+        foreach ($rows as $row) {
+            $result[$row['id']] = [
+                'latitude' => $row['latitude'],
+                'longitude' => $row['longitude'],
+            ];
+        }
+
+        return $result;
+    }
 }
