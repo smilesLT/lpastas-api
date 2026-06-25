@@ -28,13 +28,15 @@ class RecalculationService
 
             $items = $this->resolveOrderItems($order);
 
-            $newAllocation = $this->allocationService->allocate(
+            $result = $this->allocationService->allocate(
                 $items,
                 $order->getLatitude(),
                 $order->getLongitude()
             );
 
-            if ($newAllocation === null) {
+            $newAllocation = $result['allocation'];
+
+            if (empty($newAllocation)) {
                 continue;
             }
 

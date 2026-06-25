@@ -26,6 +26,8 @@ cd <repository-directory>
 docker compose up -d --build
 ```
 
+This starts four services: `php` (PHP 8.3-FPM), `nginx` (web server on port 8080), `db` (PostgreSQL 16 on port 5432), and `rabbitmq` (RabbitMQ on ports 5672 and 15672).
+
 ### 3. Set up the database
 
 ```bash
@@ -40,6 +42,16 @@ docker compose exec php php bin/console doctrine:fixtures:load --no-interaction
 ```
 
 The API is now available at **http://localhost:8080**.
+
+### 5. Start the message worker
+
+Order cancellation triggers asynchronous recalculation via RabbitMQ. Start the worker to process these messages:
+
+```bash
+docker compose exec php php bin/console messenger:consume async --limit=100 -vv
+```
+
+Run this in a separate terminal. The RabbitMQ management UI is available at **http://localhost:15672** (login: `app` / `secret`).
 
 ---
 
@@ -71,6 +83,8 @@ docker compose exec php php bin/phpunit tests/Service
 docker compose exec php php bin/phpunit tests/Controller
 ```
 
+Tests use a `sync` transport in the test environment — the RabbitMQ worker is not required for tests to run.
+
 ---
 
 ## Design Decisions
@@ -79,25 +93,25 @@ docker compose exec php php bin/phpunit tests/Controller
 When an order is placed, the system finds the optimal combination of warehouses to fulfil it. Rules in priority order:
 1. Minimise the number of warehouses used — fewer warehouses means lower fulfilment cost
 2. Among combinations using the same number of warehouses, prefer those closest to the delivery address
-3. Among warehouses at equal distance, prefer the one with least leftover stock after fulfilling — to avoid fragmenting inventory
+3. Among warehouses at equal distance, prefer the one with least leftover stock after fulfilling — to avoid fragmenting inventory. Leftover quality is measured by counting fully emptied warehouse slots first, then total remaining units.
 
-**Order rejection**
-If an order cannot be fully fulfilled, it is rejected entirely. Partial reservations are not supported — in a real system stock availability would be checked before the customer completes checkout.
+**Partial reservation**
+If some products in an order are unavailable but others are, the order is marked as `partially_reserved` and the available products are reserved. The response includes a `missing` array listing unavailable items. If no products can be fulfilled at all, the order is rejected with `422`.
 
-**Cancellation and recalculation**
-When an order is cancelled, reserved stock is released back to warehouses. The system then recalculates existing reservations for all reserved orders to determine whether a more optimal allocation is now possible with the freed stock.
+**Asynchronous recalculation via RabbitMQ**
+When an order is cancelled, reserved stock is released and a `RecalculateReservationsMessage` is dispatched to RabbitMQ. A background worker consumes the message and re-runs the allocation algorithm for all currently reserved orders. If a more optimal allocation is found (fewer warehouses), the reservation is updated and a history record with action `reallocated` is written. Using a message queue means the cancellation response is instant — recalculation happens asynchronously without blocking the API. In production, the worker would run as a supervised background service. For testing, the `sync` transport is used so the handler runs immediately during tests.
 
 **Geocoding and distance**
-Warehouse and order delivery addresses are geocoded on save using the [Nominatim](https://nominatim.openstreetmap.org/) API (OpenStreetMap, free, no API key required). Resolved coordinates are stored in the database. Distance between warehouse and delivery address is calculated using the Haversine formula — no external API calls at query time.
+Warehouse and order delivery addresses are geocoded on save using the [Nominatim](https://nominatim.openstreetmap.org/) API (OpenStreetMap, free, no API key required). Resolved coordinates are stored in the database. Distance between warehouse and delivery address is calculated at query time using the Haversine formula — accurate great-circle distance with no external API calls.
 
 **Stock reservation vs stock quantity**
 The `warehouse_stock` table holds the actual available quantity. Reservations are tracked separately in `order_reservations`. When an order ships, reserved quantities are deducted from `warehouse_stock` and the reservation records are removed. This separation ensures reserved stock cannot be double-allocated.
 
 **Reservation history**
-Reservation records are never deleted — when an order is shipped, cancelled, or reallocated after a cancellation, the reservation is moved to a `reservation_history` table with an `action` field (`reserved`, `shipped`, `cancelled`, `reallocated`). This provides a full audit trail of all stock movements without losing any data.
+Reservation records are never deleted — when an order is shipped, cancelled, or reallocated, the reservation is moved to `reservation_history` with an `action` field (`reserved`, `shipped`, `cancelled`, `reallocated`). This provides a full audit trail of all stock movements without losing data.
 
 **Sample data**
-Fixtures include several warehouses across Lithuania, a set of products with SKUs, warehouse stock levels, and sample orders demonstrating all scenarios: full reservation, rejection due to insufficient stock, shipping, and cancellation with recalculation.
+Fixtures include four warehouses across Lithuania (Vilnius, Kaunas, Klaipėda, Šiauliai) with real coordinates, five products with SKUs, and stock levels designed to demonstrate all scenarios: full reservation from a single warehouse, reservation split across warehouses, partial reservation due to insufficient stock, and recalculation after cancellation.
 
 ---
 
@@ -117,10 +131,10 @@ Creates a new order and reserves stock across warehouses.
 
 ```json
 {
-    "deliveryAddress": "Gedimino pr. 1, Vilnius, Lithuania",
+    "deliveryAddress": "Gedimino pr. 9, Vilnius, Lithuania",
     "items": [
-        { "sku": "TSHIRT-RED-L", "quantity": 2 },
-        { "sku": "MUG-BLACK", "quantity": 1 }
+        { "sku": "LAPTOP-STAND-01", "quantity": 2 },
+        { "sku": "MOUSE-WL-01", "quantity": 1 }
     ]
 }
 ```
@@ -139,25 +153,43 @@ Creates a new order and reserves stock across warehouses.
 {
     "id": 1,
     "status": "reserved",
-    "deliveryAddress": "Gedimino pr. 1, Vilnius, Lithuania",
+    "deliveryAddress": "Gedimino pr. 9, Vilnius, Lithuania",
     "items": [
-        { "sku": "TSHIRT-RED-L", "quantity": 2 },
-        { "sku": "MUG-BLACK", "quantity": 1 }
+        { "sku": "LAPTOP-STAND-01", "quantity": 2 },
+        { "sku": "MOUSE-WL-01", "quantity": 1 }
     ],
     "reservations": [
-        { "warehouse": "Vilnius Warehouse", "sku": "TSHIRT-RED-L", "quantity": 2 },
-        { "warehouse": "Kaunas Warehouse", "sku": "MUG-BLACK", "quantity": 1 }
-    ]
+        { "warehouse": "Vilnius Central Warehouse", "sku": "LAPTOP-STAND-01", "quantity": 2 },
+        { "warehouse": "Vilnius Central Warehouse", "sku": "MOUSE-WL-01", "quantity": 1 }
+    ],
+    "createdAt": "2026-06-25T13:36:54+00:00"
 }
 ```
 
-`422 Unprocessable Entity` — insufficient stock to fulfil the order.
+`201 Created` — order partially reserved (some items unavailable).
 ```json
 {
-    "error": "Order cannot be fulfilled",
+    "id": 2,
+    "status": "partially_reserved",
+    "deliveryAddress": "Gedimino pr. 9, Vilnius, Lithuania",
+    "items": [
+        { "sku": "LAPTOP-STAND-01", "quantity": 2 },
+        { "sku": "KB-MECH-01", "quantity": 5 }
+    ],
+    "reservations": [
+        { "warehouse": "Vilnius Central Warehouse", "sku": "LAPTOP-STAND-01", "quantity": 2 }
+    ],
     "missing": [
-        { "sku": "TSHIRT-RED-L", "requested": 2, "available": 0 }
-    ]
+        { "sku": "KB-MECH-01", "requested": 5, "available": 0 }
+    ],
+    "createdAt": "2026-06-25T13:37:00+00:00"
+}
+```
+
+`422 Unprocessable Entity` — no products can be fulfilled.
+```json
+{
+    "error": "Order cannot be fulfilled with current stock levels."
 }
 ```
 
@@ -165,7 +197,7 @@ Creates a new order and reserves stock across warehouses.
 ```json
 {
     "error": "Validation failed",
-    "violations": ["items: This collection should contain 1 element or more."]
+    "violations": ["deliveryAddress and items are required"]
 }
 ```
 
@@ -181,7 +213,11 @@ Ships an order — deducts reserved quantities from warehouse stock and marks th
 ```json
 {
     "id": 1,
-    "status": "shipped"
+    "status": "shipped",
+    "deliveryAddress": "Gedimino pr. 9, Vilnius, Lithuania",
+    "items": [{ "sku": "LAPTOP-STAND-01", "quantity": 2 }],
+    "reservations": [],
+    "createdAt": "2026-06-25T13:36:54+00:00"
 }
 ```
 
@@ -198,7 +234,7 @@ Ships an order — deducts reserved quantities from warehouse stock and marks th
 
 ### POST `/api/orders/{id}/cancel`
 
-Cancels an order, releases reserved stock, and recalculates existing reservations.
+Cancels an order, releases reserved stock, and dispatches an asynchronous recalculation job via RabbitMQ.
 
 #### Responses
 
@@ -206,7 +242,11 @@ Cancels an order, releases reserved stock, and recalculates existing reservation
 ```json
 {
     "id": 1,
-    "status": "cancelled"
+    "status": "cancelled",
+    "deliveryAddress": "Gedimino pr. 9, Vilnius, Lithuania",
+    "items": [{ "sku": "LAPTOP-STAND-01", "quantity": 2 }],
+    "reservations": [],
+    "createdAt": "2026-06-25T13:36:54+00:00"
 }
 ```
 
@@ -232,11 +272,11 @@ Returns all warehouses with current stock levels.
 [
     {
         "id": 1,
-        "name": "Vilnius Warehouse",
-        "address": "Kalvarijų g. 1, Vilnius, Lithuania",
+        "name": "Vilnius Central Warehouse",
+        "address": "Kalvarijų g. 125, Vilnius, Lithuania",
         "stock": [
-            { "sku": "TSHIRT-RED-L", "quantity": 10 },
-            { "sku": "MUG-BLACK", "quantity": 5 }
+            { "sku": "LAPTOP-STAND-01", "name": "Laptop Stand", "quantity": 10 },
+            { "sku": "MOUSE-WL-01", "name": "Wireless Mouse", "quantity": 5 }
         ]
     }
 ]
@@ -253,7 +293,7 @@ Returns all products.
 `200 OK`
 ```json
 [
-    { "id": 1, "name": "T-Shirt Red Large", "sku": "TSHIRT-RED-L" },
-    { "id": 2, "name": "Black Mug", "sku": "MUG-BLACK" }
+    { "id": 1, "name": "Laptop Stand", "sku": "LAPTOP-STAND-01" },
+    { "id": 2, "name": "Wireless Mouse", "sku": "MOUSE-WL-01" }
 ]
 ```
